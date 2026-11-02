@@ -131,12 +131,22 @@ enum ScreenName: String, CaseIterable {
 	case powerChannelLabels = "Power Channel Labels"
 	case noiseFloorInfo = "Noise Floor Info"
 	case localStatsLog = "Local Stats Log"
+	case deviceScreen = "Device Screen"
 
 	// MARK: Onboarding
 
+	case onboardingWelcome = "Onboarding Welcome"
 	case onboardingNotifications = "Onboarding Notifications"
 	case onboardingLocation = "Onboarding Location"
 	case onboardingBluetooth = "Onboarding Bluetooth"
 	case onboardingLocalNetwork = "Onboarding Local Network"
 	case onboardingSiri = "Onboarding Siri"
+
+	// MARK: Radio setup
+
+	case radioSetupIntro = "Radio Setup Intro"
+	case radioSetupRegion = "Radio Setup Region"
+	case radioSetupPreset = "Radio Setup Preset"
+	case radioSetupName = "Radio Setup Name"
+	case radioSetupDone = "Radio Setup Done"
 }

@@ -60,6 +60,9 @@ struct ClusterMapOverlayStyle {
 	/// the direction of travel. Two lines over the same leg in opposite directions both shift to
 	/// their own right, so they sit side by side.
 	var sideOffset: CGFloat = 0
+	/// The stroke width in points at each map zoom level, in place of `lineWidth`, set again when the
+	/// zoom changes. A zoom where it is 0 hides the overlay.
+	var widthAtZoom: (@Sendable (Double) -> CGFloat)?
 }
 
 /// An `MKPolylineRenderer` that also draws small chevrons along the line pointing in the direction of
@@ -169,6 +172,10 @@ struct ClusterMapOverlay: Identifiable {
 	let id: AnyHashable
 	let overlay: MKOverlay
 	let style: ClusterMapOverlayStyle
+	/// Item ids the overlay belongs to, such as the nodes a precision circle is drawn for. It's
+	/// hidden while every one of them is inside a cluster, so a cluster badge doesn't sit on stray
+	/// circles.
+	var owners: [AnyHashable] = []
 }
 
 /// A standalone, non-clustering map annotation hosting an arbitrary SwiftUI view (route start/finish
@@ -463,7 +470,7 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 		private var coverageAreasApplied: [GeoBounds] = []
 		private var coverageDark = false
 
-		// Custom map controls (compass + pitch toggle), pinned bottom-trailing above the button bar.
+		// Custom map controls (compass + pitch toggle); see `installControls` for where they sit.
 		private weak var hostMapView: MKMapView?
 		private var controlsStack: UIStackView?
 		private var controlsBottomConstraint: NSLayoutConstraint?
@@ -485,6 +492,10 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 		private var overlaysByID: [AnyHashable: ClusterMapOverlay] = [:]
 		/// Per-MKOverlay style, keyed by object identity, for O(1) lookup in `rendererFor`.
 		private var styleByOverlay: [ObjectIdentifier: ClusterMapOverlayStyle] = [:]
+		/// Per-MKOverlay owners, for overlays hidden while their items are clustered.
+		private var ownersByOverlay: [ObjectIdentifier: [AnyHashable]] = [:]
+		/// Items inside a cluster now, refreshed as clusters form and break up.
+		private var clusteredIDs: Set<AnyHashable> = []
 
 		/// True while `updateUIView` is mutating the map. Mutating annotations/overlays hosts SwiftUI
 		/// pins and writes the region binding back, either of which can synchronously re-invalidate
@@ -546,20 +557,21 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 			userTrackingCircle?.isHidden = !config.showsUserLocation
 			mapView.showsScale = config.showsScale
 			updatePitchControl(for: mapView)
-			// A custom compass + pitch toggle are installed in `installControls` (bottom-leading); the
-			// built-in top-right compass is disabled there.
+			// A custom compass + pitch toggle are installed in `installControls`; the built-in
+			// compass is disabled there.
 			mapView.isPitchEnabled = config.showsPitchControl
 		}
 
-		// MARK: Custom controls (pitch toggle, tracking and compass, bottom-leading)
+		// MARK: Custom controls (pitch toggle, tracking and compass)
 
-		/// Installs (once) a pitch toggle, tracking button and compass pinned to the map's bottom-leading
-		/// safe area, lifted by `bottomInset`, like the Maps app. Disables the built-in compass.
+		/// Installs (once) a pitch toggle, tracking button and compass, like the Maps app: in the
+		/// map's bottom-leading safe area on a phone, lifted by `bottomInset`, and top-trailing on an
+		/// iPad, a Mac and Vision Pro. Disables the built-in compass.
 		func installControls(on mapView: MKMapView, bottomInset: CGFloat) {
 			hostMapView = mapView
 			mapView.showsCompass = false
-			if let controlsBottomConstraint {
-				controlsBottomConstraint.constant = -bottomInset
+			if controlsStack != nil {
+				controlsBottomConstraint?.constant = -bottomInset
 				return
 			}
 			let compass = MKCompassButton(mapView: mapView)
@@ -586,17 +598,25 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 			stack.alignment = .center
 			stack.translatesAutoresizingMaskIntoConstraints = false
 			mapView.addSubview(stack)
-			let bottom = stack.bottomAnchor.constraint(equalTo: mapView.safeAreaLayoutGuide.bottomAnchor, constant: -bottomInset)
-			NSLayoutConstraint.activate([
-				stack.leadingAnchor.constraint(equalTo: mapView.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-				bottom
-			])
+			let guide = mapView.safeAreaLayoutGuide
+			if UIDevice.current.userInterfaceIdiom == .phone {
+				let bottom = stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -bottomInset)
+				NSLayoutConstraint.activate([
+					stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
+					bottom
+				])
+				controlsBottomConstraint = bottom
+			} else {
+				NSLayoutConstraint.activate([
+					stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+					stack.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12)
+				])
+			}
 			controlsStack = stack
-			controlsBottomConstraint = bottom
 			updatePitchControl(for: mapView)
 		}
 
-		/// A round button on the map's leading side, like the Maps app's: Liquid Glass where the OS
+		/// A round map button, like the Maps app's: Liquid Glass where the OS
 		/// has it, a translucent disc before that.
 		static func controlCircle(around control: UIView) -> UIView {
 			let size: CGFloat = 48
@@ -728,9 +748,11 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 					if existing.overlay === entry.overlay { continue } // unchanged
 					toRemove.append(existing.overlay)
 					styleByOverlay[ObjectIdentifier(existing.overlay)] = nil
+					ownersByOverlay[ObjectIdentifier(existing.overlay)] = nil
 				}
 				overlaysByID[entry.id] = entry
 				styleByOverlay[ObjectIdentifier(entry.overlay)] = entry.style
+				ownersByOverlay[ObjectIdentifier(entry.overlay)] = entry.owners.isEmpty ? nil : entry.owners
 				toAdd.append(entry)
 			}
 
@@ -738,6 +760,7 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 			for id in overlaysByID.keys where !seen.contains(id) {
 				if let gone = overlaysByID.removeValue(forKey: id) {
 					styleByOverlay[ObjectIdentifier(gone.overlay)] = nil
+					ownersByOverlay[ObjectIdentifier(gone.overlay)] = nil
 					toRemove.append(gone.overlay)
 				}
 			}
@@ -1018,13 +1041,86 @@ struct ClusterMapView<Item: Identifiable, Pin: View, Cluster: View>: UIViewRepre
 			renderer.lineDashPattern = style.lineDash
 			renderer.lineDashPhase = style.lineDashPhase
 			renderer.lineCap = style.lineCap
+			renderer.alpha = isHiddenByCluster(overlay) ? 0 : 1
+			if let widthAtZoom = style.widthAtZoom {
+				applyZoomWidth(widthAtZoom, to: renderer, zoom: zoomLevel(of: mapView))
+			}
 			return renderer
+		}
+
+		// MARK: Widths that follow the zoom
+
+		/// The map zoom at the center of the view, from the map distance across 100 points there.
+		/// Unlike `visibleMapRect`, whose width grows as the map turns, this stays put when the
+		/// map is rotated.
+		private func zoomLevel(of mapView: MKMapView) -> Double {
+			let center = CGPoint(x: mapView.bounds.midX, y: mapView.bounds.midY)
+			let span: CGFloat = 100
+			let left = MKMapPoint(mapView.convert(CGPoint(x: center.x - span / 2, y: center.y), toCoordinateFrom: mapView))
+			let right = MKMapPoint(mapView.convert(CGPoint(x: center.x + span / 2, y: center.y), toCoordinateFrom: mapView))
+			let mapDistance = hypot(right.x - left.x, right.y - left.y)
+			guard mapDistance > 0, mapDistance.isFinite else { return 0 }
+			return OfflineMapPalette.zoomLevel(zoomScale: span / mapDistance)
+		}
+
+		/// Sets a renderer's width for `zoom`; true when that changed it.
+		@discardableResult
+		private func applyZoomWidth(_ widthAtZoom: (Double) -> CGFloat, to renderer: MKOverlayPathRenderer, zoom: Double) -> Bool {
+			let width = widthAtZoom(zoom)
+			let alpha: CGFloat = width > 0 ? 1 : 0
+			guard abs(renderer.lineWidth - width) > 0.01 || renderer.alpha != alpha else { return false }
+			renderer.lineWidth = width
+			renderer.alpha = alpha
+			return true
+		}
+
+		/// Sets the zoom-width overlays (the offline map's roads) for the zoom the map has settled at.
+		/// MapKit's own line renderers are kept, so they draw with the rest of the map; the width
+		/// steps when a zoom gesture ends. Only a renderer whose width changed is redrawn, so a pan
+		/// redraws nothing and a small zoom across a road's first stop still shows it.
+		func refreshZoomWidths(on mapView: MKMapView) {
+			let zoom = zoomLevel(of: mapView)
+			for entry in overlaysByID.values {
+				guard let widthAtZoom = entry.style.widthAtZoom,
+					  let renderer = mapView.renderer(for: entry.overlay) as? MKOverlayPathRenderer,
+					  applyZoomWidth(widthAtZoom, to: renderer, zoom: zoom) else { continue }
+				renderer.setNeedsDisplay()
+			}
+		}
+
+		// MARK: Overlays of clustered items
+
+		private func isHiddenByCluster(_ overlay: MKOverlay) -> Bool {
+			guard let owners = ownersByOverlay[ObjectIdentifier(overlay)] else { return false }
+			return owners.allSatisfy(clusteredIDs.contains)
+		}
+
+		/// Hides the overlays whose items have all gone into clusters, and shows them again when the
+		/// clusters break up.
+		func refreshClusteredOverlays(on mapView: MKMapView) {
+			guard !ownersByOverlay.isEmpty else { return }
+			let clustered = Set(mapView.annotations
+				.compactMap { $0 as? MKClusterAnnotation }
+				.flatMap(\.memberAnnotations)
+				.compactMap { ($0 as? ItemAnnotation<Item>).map { AnyHashable($0.identifier) } })
+			guard clustered != clusteredIDs else { return }
+			clusteredIDs = clustered
+			for entry in overlaysByID.values where !entry.owners.isEmpty {
+				mapView.renderer(for: entry.overlay)?.alpha = isHiddenByCluster(entry.overlay) ? 0 : 1
+			}
+		}
+
+		/// Clusters form and break up as views come and go.
+		func mapView(_ mapView: MKMapView, didAdd views: [MKAnnotationView]) {
+			refreshClusteredOverlays(on: mapView)
 		}
 
 		// MARK: Camera write-back (user gestures → region binding), loop-guarded
 
 		func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
 			updatePitchControl(for: mapView)
+			refreshClusteredOverlays(on: mapView)
+			refreshZoomWidths(on: mapView)
 			// Ignore the callback caused by our own external write (guard #1).
 			guard !isApplyingExternalRegion else {
 				isApplyingExternalRegion = false
@@ -1149,6 +1245,10 @@ extension ItemAnnotation: AnyClusteredAnnotation {
 private class HostingAnnotationViewBase: MKAnnotationView {
 	/// The persistent `UIView & UIContentView` made from a `UIHostingConfiguration`.
 	private var hostContentView: (UIView & UIContentView)?
+	/// The view's size as a share of what it draws. MapKit clusters views whose frames touch, so a
+	/// smaller frame lets pins overlap before they merge. The content draws past the frame, and
+	/// taps anywhere on it still land.
+	var collisionScale: CGFloat = 1
 
 	override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
 		super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
@@ -1180,15 +1280,38 @@ private class HostingAnnotationViewBase: MKAnnotationView {
 		// Size the annotation view to the hosted content so hit-testing / anchoring are correct.
 		let target = hostContentView?.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
 			?? CGSize(width: 40, height: 40)
-		frame = CGRect(origin: frame.origin, size: CGSize(width: max(target.width, 1),
-														  height: max(target.height, 1)))
+		// Resize about the center: MapKit has already placed the center on the coordinate, and
+		// changing the frame from its old corner would move the pin until the next layout.
+		bounds = CGRect(origin: .zero, size: CGSize(width: max(target.width * collisionScale, 1),
+													height: max(target.height * collisionScale, 1)))
 		centerOffset = .zero // MapKit places the view's CENTER on the coordinate — what we want.
 	}
+
+	/// Taps land anywhere on the drawn content, which can be larger than the frame.
+	override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+		if let hostContentView, hostContentView.frame.contains(point) { return true }
+		return super.point(inside: point, with: event)
+	}
+}
+
+/// How much of a pin or cluster badge counts when MapKit decides what to merge. Half the circle:
+/// pins can overlap by half before they merge, so the map groups only pins that would cover each
+/// other's names.
+enum ClusterMapCollision {
+	static let scale: CGFloat = 0.5
 }
 
 /// Hosts an arbitrary SwiftUI pin. Registered with the map so MapKit dequeues / reuses it.
 private final class HostingAnnotationView: HostingAnnotationViewBase {
 	static let reuseID = "ClusterMapView.pin"
+
+	override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+		super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+		collisionScale = ClusterMapCollision.scale
+	}
+
+	@available(*, unavailable)
+	required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
 	/// MapKit reads `clusteringIdentifier` off the annotation VIEW when forming clusters; mirror the
 	/// annotation's identifier onto the view whenever the (reused) annotation is reassigned.
@@ -1208,6 +1331,7 @@ private final class HostingClusterView: HostingAnnotationViewBase {
 	override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
 		super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
 		displayPriority = .defaultHigh // clusters win over individual pins when they overlap
+		collisionScale = ClusterMapCollision.scale
 	}
 
 	@available(*, unavailable)
